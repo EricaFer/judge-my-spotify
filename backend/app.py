@@ -1,6 +1,7 @@
 import os
 import base64
 import secrets
+import time
 from urllib.parse import urlencode
 
 import requests
@@ -46,7 +47,7 @@ def create_app() -> Flask:
 
         if access_token:
             body.append("<p>Authenticated with Spotify.</p>")
-            body.append("<p><a href='/me'>View profile</a> | <a href='/top'>Your top tracks/artists</a> | <a href='/logout'>Logout</a></p>")
+            body.append("<p><a href='/dashboard'>Dashboard</a> | <a href='/me'>Profile JSON</a> | <a href='/top-json'>Top JSON</a> | <a href='/refresh'>Refresh token</a> | <a href='/logout'>Logout</a></p>")
         else:
             body.append("<a href='/login'><button>Log in with Spotify</button></a>")
 
@@ -110,6 +111,9 @@ def create_app() -> Flask:
         session["refresh_token"] = payload.get("refresh_token")
         session["token_type"] = payload.get("token_type", "Bearer")
         session["scope"] = payload.get("scope", "")
+        # Track expiry to support refresh
+        expires_in = payload.get("expires_in", 3600)
+        session["expires_at"] = int(time.time()) + int(expires_in)
 
         # Clean used state
         session.pop("oauth_state", None)
@@ -128,27 +132,147 @@ def create_app() -> Flask:
             return None
         return {"Authorization": f"Bearer {token}"}
 
+    def _needs_refresh():
+        expires_at = session.get("expires_at")
+        if not expires_at:
+            return False
+        # Refresh a minute early
+        return time.time() > (expires_at - 60)
+
+    def _refresh_access_token():
+        refresh_token = session.get("refresh_token")
+        if not refresh_token:
+            return False
+        basic = base64.b64encode(f"{CLIENT_ID}:{CLIENT_SECRET}".encode()).decode()
+        headers = {
+            "Authorization": f"Basic {basic}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        data = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+        res = requests.post(SPOTIFY_TOKEN_URL, data=data, headers=headers, timeout=30)
+        if res.status_code != 200:
+            return False
+        payload = res.json()
+        access_token = payload.get("access_token")
+        if access_token:
+            session["access_token"] = access_token
+        # Spotify may or may not return a new refresh_token
+        if payload.get("refresh_token"):
+            session["refresh_token"] = payload.get("refresh_token")
+        expires_in = payload.get("expires_in", 3600)
+        session["expires_at"] = int(time.time()) + int(expires_in)
+        return True
+
+    def _ensure_token():
+        headers = _auth_headers()
+        if not headers:
+            return False
+        if _needs_refresh():
+            return _refresh_access_token()
+        return True
+
     @app.route("/me")
     def me():
-        headers = _auth_headers()
-        if not headers:
+        if not _ensure_token():
             return redirect(url_for("index"))
-        res = requests.get(f"{SPOTIFY_API_BASE}/me", headers=headers, timeout=30)
+        res = requests.get(f"{SPOTIFY_API_BASE}/me", headers=_auth_headers(), timeout=30)
         return jsonify(res.json()), res.status_code
 
-    @app.route("/top")
-    def top():
+    def _fetch_top(time_range: str = "short_term", limit: int = 50):
+        params = {"limit": limit, "time_range": time_range}
         headers = _auth_headers()
-        if not headers:
+        tracks_res = requests.get(
+            f"{SPOTIFY_API_BASE}/me/top/tracks", headers=headers, params=params, timeout=30
+        )
+        artists_res = requests.get(
+            f"{SPOTIFY_API_BASE}/me/top/artists", headers=headers, params=params, timeout=30
+        )
+        return tracks_res.json(), artists_res.json()
+
+    def _fetch_audio_features(track_ids):
+        if not track_ids:
+            return {}
+        headers = _auth_headers()
+        features = {}
+        # Batch up to 100 per request
+        for i in range(0, len(track_ids), 100):
+            batch = track_ids[i : i + 100]
+            params = {"ids": ",".join(batch)}
+            res = requests.get(
+                f"{SPOTIFY_API_BASE}/audio-features", headers=headers, params=params, timeout=30
+            )
+            if res.status_code == 200:
+                data = res.json().get("audio_features", [])
+                for item in data:
+                    if item and item.get("id"):
+                        features[item["id"]] = item
+        return features
+
+    @app.route("/top-json")
+    def top_json():
+        if not _ensure_token():
             return redirect(url_for("index"))
-        # Minimal taste surface for later judging
-        params = {"limit": 10, "time_range": "medium_term"}
-        artists = requests.get(f"{SPOTIFY_API_BASE}/me/top/artists", headers=headers, params=params, timeout=30)
-        tracks = requests.get(f"{SPOTIFY_API_BASE}/me/top/tracks", headers=headers, params=params, timeout=30)
+        tracks_json, artists_json = _fetch_top(time_range="short_term", limit=50)
+        track_ids = [t.get("id") for t in tracks_json.get("items", []) if t.get("id")]
+        features = _fetch_audio_features(track_ids)
         return jsonify({
-            "artists": artists.json(),
-            "tracks": tracks.json(),
+            "tracks": tracks_json,
+            "artists": artists_json,
+            "audio_features": features,
         }), 200
+
+    @app.route("/dashboard")
+    def dashboard():
+        if not _ensure_token():
+            return redirect(url_for("index"))
+        tracks_json, artists_json = _fetch_top(time_range="short_term", limit=50)
+        tracks = tracks_json.get("items", [])
+        artists = artists_json.get("items", [])
+        track_ids = [t.get("id") for t in tracks if t.get("id")]
+        features = _fetch_audio_features(track_ids)
+
+        # Build simple HTML table
+        rows = []
+        for t in tracks:
+            tid = t.get("id")
+            feat = features.get(tid, {})
+            name = t.get("name", "?")
+            artist_names = ", ".join([a.get("name", "?") for a in t.get("artists", [])])
+            danceability = feat.get("danceability", "")
+            energy = feat.get("energy", "")
+            valence = feat.get("valence", "")
+            tempo = feat.get("tempo", "")
+            rows.append(
+                f"<tr><td>{name}</td><td>{artist_names}</td><td>{danceability}</td><td>{energy}</td><td>{valence}</td><td>{tempo}</td></tr>"
+            )
+
+        html = f"""
+        <h2>Top Summary</h2>
+        <p>Tracks: {len(tracks)} | Artists: {len(artists)}</p>
+        <p><a href='/top-json'>View raw JSON</a> | <a href='/logout'>Logout</a></p>
+        <table border='1' cellpadding='6' cellspacing='0'>
+          <thead>
+            <tr>
+              <th>Track</th>
+              <th>Artist</th>
+              <th>Danceability</th>
+              <th>Energy</th>
+              <th>Valence</th>
+              <th>Tempo</th>
+            </tr>
+          </thead>
+          <tbody>
+            {''.join(rows)}
+          </tbody>
+        </table>
+        """
+        return make_response(html)
+
+    @app.route("/refresh")
+    def refresh():
+        if _refresh_access_token():
+            return redirect(url_for("dashboard"))
+        return "Failed to refresh token", 400
 
     return app
 
@@ -156,5 +280,4 @@ def create_app() -> Flask:
 app = create_app()
 
 if __name__ == "__main__":
-    # Default dev server on 127.0.0.1:5000 to match suggested redirect
     app.run(host="127.0.0.1", port=5000, debug=True)
